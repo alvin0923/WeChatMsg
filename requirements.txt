@@ -1,0 +1,4 @@
+# Core Web UI and demo mode use Python standard library only.
+# Install these when decrypting real SQLCipher 4 / zstd-compressed WeChat 4.0 databases:
+sqlcipher3>=0.5.4
+zstandard>=0.23.0

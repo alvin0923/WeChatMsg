@@ -1,0 +1,6 @@
+{
+  "__comment": "Copy this file to keys.json and fill in hex keys (64 chars) or raw SQLCipher keys (x'<key><salt>').",
+  "session/session.db": "",
+  "contact/contact.db": "",
+  "message/message_0.db": ""
+}

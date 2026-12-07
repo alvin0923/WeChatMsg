@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WeChatMsg2 - 微信 4.0 消息预览</title>
+  <style>
+    :root {
+      --bg: #f3f3f3;
+      --sidebar-bg: #eae8e7;
+      --sidebar-hover: #dcd9d8;
+      --sidebar-active: #c8c6c5;
+      --chat-bg: #f5f5f5;
+      --bubble-self: #95ec69;
+      --bubble-other: #ffffff;
+      --border: #e0e0e0;
+      --text: #1a1a1a;
+      --muted: #7a7a7a;
+      --accent: #07c160;
+      --warn-bg: #fff7e6;
+      --warn-text: #ad6800;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: var(--bg);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: #2e2e2e;
+      color: #fff;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+    }
+    .status-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: #444;
+    }
+    .badge.ok { background: #07c160; color: #fff; }
+    .badge.warn { background: #faad14; color: #111; }
+    button.sync-btn {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.sync-btn:hover { opacity: 0.9; }
+    .banner {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      padding: 8px 16px;
+      font-size: 12px;
+      border-bottom: 1px solid #ffe58f;
+      display: none;
+    }
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    .sidebar {
+      width: 310px;
+      background: var(--sidebar-bg);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .search-box {
+      padding: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .search-box input {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid #d5d5d5;
+      outline: none;
+      font-size: 13px;
+    }
+    .session-list {
+      flex: 1;
+      overflow-y: auto;
+    }
+    .session-item {
+      padding: 11px 12px;
+      border-bottom: 1px solid #e1dfde;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .session-item:hover { background: var(--sidebar-hover); }
+    .session-item.active { background: var(--sidebar-active); }
+    .session-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .session-name {
+      font-weight: 600;
+      font-size: 14px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .session-time {
+      font-size: 11px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .session-bottom {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .session-summary {
+      font-size: 12px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .unread {
+      background: #fa5151;
+      color: #fff;
+      border-radius: 999px;
+      font-size: 11px;
+      padding: 1px 6px;
+      flex-shrink: 0;
+    }
+    .chat-pane {
+      flex: 1;
+      background: var(--chat-bg);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+    .chat-header {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      background: #f5f5f5;
+      font-weight: 600;
+      font-size: 15px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .chat-subtitle {
+      font-size: 12px;
+      font-weight: normal;
+      color: var(--muted);
+    }
+    .message-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .empty-state {
+      margin: auto;
+      color: var(--muted);
+      font-size: 14px;
+      text-align: center;
+    }
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 72%;
+    }
+    .msg-row.self {
+      align-self: flex-end;
+      align-items: flex-end;
+    }
+    .msg-row.other {
+      align-self: flex-start;
+      align-items: flex-start;
+    }
+    .msg-meta {
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .bubble {
+      padding: 9px 13px;
+      border-radius: 8px;
+      font-size: 14px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+      box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+    }
+    .msg-row.self .bubble { background: var(--bubble-self); }
+    .msg-row.other .bubble { background: var(--bubble-other); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="status-group">
+      <strong>WeChatMsg2 (4.0)</strong>
+      <span id="procBadge" class="badge">进程检测中...</span>
+      <span id="acctInfo">账号: -</span>
+      <span id="dbStats">数据库: -</span>
+    </div>
+    <button class="sync-btn" onclick="resync()">重新同步与解密</button>
+  </header>
+  <div id="warnBanner" class="banner"></div>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="search-box">
+        <input id="searchInput" type="text" placeholder="搜索会话名称或 wxid..." oninput="renderSessions()" />
+      </div>
+      <div id="sessionList" class="session-list"></div>
+    </aside>
+
+    <main class="chat-pane">
+      <div class="chat-header">
+        <span id="chatTitle">请选择左侧会话</span>
+        <span id="chatSubtitle" class="chat-subtitle"></span>
+      </div>
+      <div id="messageList" class="message-list">
+        <div class="empty-state">点击左侧任意会话即可查看聊天记录</div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    let allSessions = [];
+    let currentTalker = null;
+
+    function fmtTime(ts) {
+      if (!ts) return "";
+      const d = new Date(ts * 1000);
+      const pad = n => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement("div");
+      div.textContent = text ?? "";
+      return div.innerHTML;
+    }
+
+    async function fetchStatus() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      const procBadge = document.getElementById("procBadge");
+      if (data.process_status && data.process_status.is_running) {
+        procBadge.textContent = `运行中: ${data.process_status.process_name}`;
+        procBadge.className = "badge ok";
+      } else {
+        procBadge.textContent = "微信未运行 (离线目录模式)";
+        procBadge.className = "badge warn";
+      }
+      document.getElementById("acctInfo").textContent = `账号: ${data.account_wxid || "-"}`;
+      document.getElementById("dbStats").textContent =
+        `发现 ${data.discovered_count} / 拷贝 ${data.copied_count} / 可读 ${data.decrypted_count}`;
+
+      const notes = [];
+      if (data.skipped_missing_key && data.skipped_missing_key.length > 0) {
+        notes.push(`以下加密库尚未提供 Key（请在 plugins/custom_key_provider.py 或 keys.json 中提供）：${data.skipped_missing_key.join(", ")}`);
+      }
+      if (data.errors && data.errors.length > 0) {
+        notes.push(`错误：${data.errors.join(" | ")}`);
+      }
+      const banner = document.getElementById("warnBanner");
+      if (notes.length > 0) {
+        banner.textContent = notes.join(" ； ");
+        banner.style.display = "block";
+      } else {
+        banner.style.display = "none";
+      }
+    }
+
+    async function fetchSessions() {
+      const res = await fetch("/api/sessions");
+      const data = await res.json();
+      allSessions = data.sessions || [];
+      renderSessions();
+    }
+
+    function renderSessions() {
+      const kw = document.getElementById("searchInput").value.trim().toLowerCase();
+      const container = document.getElementById("sessionList");
+      const filtered = allSessions.filter(s =>
+        !kw ||
+        (s.display_name || "").toLowerCase().includes(kw) ||
+        (s.username || "").toLowerCase().includes(kw)
+      );
+
+      if (filtered.length === 0) {
+        container.innerHTML = '<div class="empty-state" style="padding:24px;">暂无可展示的会话</div>';
+        return;
+      }
+
+      container.innerHTML = filtered.map((s, idx) => `
+        <div class="session-item ${s.username === currentTalker ? "active" : ""}" data-idx="${idx}">
+          <div class="session-top">
+            <span class="session-name">${s.is_top ? "📌 " : ""}${escapeHtml(s.display_name)}</span>
+            <span class="session-time">${fmtTime(s.last_msg_time)}</span>
+          </div>
+          <div class="session-bottom">
+            <span class="session-summary">${escapeHtml(s.summary || s.username)}</span>
+            ${s.unread_count > 0 ? `<span class="unread">${s.unread_count}</span>` : ""}
+          </div>
+        </div>
+      `).join("");
+
+      container.querySelectorAll(".session-item").forEach(el => {
+        el.addEventListener("click", () => {
+          const item = filtered[Number(el.dataset.idx)];
+          if (item) selectSession(item.username);
+        });
+      });
+    }
+
+    async function selectSession(talker) {
+      currentTalker = talker;
+      renderSessions();
+      const sess = allSessions.find(s => s.username === talker);
+      document.getElementById("chatTitle").textContent = sess ? sess.display_name : talker;
+      document.getElementById("chatSubtitle").textContent = talker;
+
+      const msgBox = document.getElementById("messageList");
+      msgBox.innerHTML = '<div class="empty-state">加载中...</div>';
+      const res = await fetch(`/api/messages?talker=${encodeURIComponent(talker)}&limit=500`);
+      const data = await res.json();
+      const messages = data.messages || [];
+
+      if (messages.length === 0) {
+        msgBox.innerHTML = '<div class="empty-state">该会话暂无可读取消息</div>';
+        return;
+      }
+
+      msgBox.innerHTML = messages.map(m => `
+        <div class="msg-row ${m.is_sender ? "self" : "other"}">
+          <div class="msg-meta">${escapeHtml(m.sender_name)} · ${escapeHtml(m.type_label)} · ${fmtTime(m.create_time)}</div>
+          <div class="bubble">${escapeHtml(m.content)}</div>
+        </div>
+      `).join("");
+      msgBox.scrollTop = msgBox.scrollHeight;
+    }
+
+    async function resync() {
+      await fetch("/api/sync", { method: "POST" });
+      await fetchStatus();
+      await fetchSessions();
+      if (currentTalker) {
+        await selectSession(currentTalker);
+      }
+    }
+
+    (async () => {
+      await fetchStatus();
+      await fetchSessions();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wechat-msg2"
+version = "0.1.0"
+description = "Modular WeChat 4.0 local database copy, SQLCipher 4 decryption, and chat viewer scaffold with pluggable KeyProvider hook."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+decrypt = [
+    "sqlcipher3>=0.5.4",
+    "zstandard>=0.23.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+wechat_msg = ["static/*.html"]
