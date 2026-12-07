@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "wechat-archive": {
+      "command": "D:\\Tools\\WeChatArchive\\WeChatArchiveMcp.exe",
+      "args": ["D:\\Backups\\WeChatReadableSnapshot"]
+    }
+  }
+}
