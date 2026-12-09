@@ -1,0 +1,46 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/CMakeFiles/minhook-populate"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/CMakeFiles/minhook-populate.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/CMakeFiles/minhook-populate-complete.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-build.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-configure.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-download.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-install.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-mkdir.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-patch.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-test.rule"
+		},
+		{
+			"file" : "D:/WorkSpace/WeChatMsg/helper/build/_deps/minhook-subbuild/minhook-populate-prefix/src/minhook-populate-stamp/minhook-populate-update.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"minhook-populate"
+		],
+		"name" : "minhook-populate"
+	}
+}

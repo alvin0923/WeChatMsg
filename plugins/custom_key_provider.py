@@ -3,39 +3,89 @@
 from __future__ import annotations
 
 import ctypes
-import re
+import ctypes.wintypes as wt
 import hashlib
-import hmac
+import hmac as hmac_mod
+import re
+import struct
 from pathlib import Path
-from ctypes import wintypes
 from typing import Iterable, Optional
 
 try:
     from wechat_msg.key_provider import KeyProvider
     from wechat_msg.models import DatabaseTarget, ProcessStatus
 except ImportError:
-    # 兼容直接或独立调试时的导入路径
     from key_provider import KeyProvider  # type: ignore[no-redef]
     from models import DatabaseTarget, ProcessStatus  # type: ignore[no-redef]
 
-# Windows 进程内存读取常量
-_PROCESS_VM_READ = 0x0010
-_PROCESS_QUERY_INFORMATION = 0x0400
+PAGE_SZ = 4096
+KEY_SZ = 32
+SALT_SZ = 16
+IV_SZ = 16
+HMAC_SZ = 64
+RESERVE_SZ = 80  # IV(16) + HMAC-SHA512(64)
+SQLITE_HDR = b"SQLite format 3\x00"
+
+# com.Tencent.WCDB.Config.Cipher blob XOR mask
+MASK = bytes.fromhex("d2c7442458020000004889442450488b450048844c2448488944254048584c24")
+NEEDLE = b"com.Tencent.WCDB.Config.Cipher"
+BLOB_MAX = 1024
+MAX_USER = 0x0000_8000_0000_0000
+MAX_READ_SZ = 64 << 20
+MAX_REGION_SZ = 500 << 20
+MAX_SCAN_ADDR = 0x7FFFFFFF0000
+
 _MEM_COMMIT = 0x1000
-_PAGE_NOACCESS = 0x01
-_PAGE_GUARD = 0x100
-_READABLE_PROTECTIONS = {0x02, 0x04, 0x20, 0x40}  # READONLY, READWRITE, EXECUTE_READ, EXECUTE_READWRITE
-
-_SQLITE_MAGIC = b"SQLite format 3\x00"
-
+_READABLE_PROTECTIONS = {0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_LIT_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64,192})'")
+
+DEBUG = True
+SKIP_REPEAT_SCAN_ON_MISS = True
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.OpenProcess.restype = wt.HANDLE
+k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.ReadProcessMemory.argtypes = [
+    wt.HANDLE,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+
+
+class _MemoryBasicInformation(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", wt.DWORD),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", wt.DWORD),
+        ("Protect", wt.DWORD),
+        ("Type", wt.DWORD),
+    ]
+
+
+k32.VirtualQueryEx.argtypes = [
+    wt.HANDLE,
+    ctypes.c_void_p,
+    ctypes.POINTER(_MemoryBasicInformation),
+    ctypes.c_size_t,
+]
+
+
+def _dbg(msg: str) -> None:
+    if DEBUG:
+        print(f"[CustomKeyProvider:DBG] {msg}", flush=True)
 
 
 def format_raw_sqlcipher_key(raw_key_hex: str, salt_hex: Optional[str] = None) -> str:
     """将 64 位 raw key 格式化为 SQLCipher 字面量或原始 hex。
 
     - 若提供 32 位 salt_hex，返回 ``x'<64hex><32hex_salt>'``
-    - 否则返回 64 位 hex 字符串（由上层 build_sqlcipher_key_candidates 自动适配）
+    - 否则返回 64 位 hex 字符串
     """
     cleaned_key = raw_key_hex.strip().lower()
     if not _HEX64_RE.match(cleaned_key):
@@ -46,52 +96,157 @@ def format_raw_sqlcipher_key(raw_key_hex: str, salt_hex: Optional[str] = None) -
         return f"x'{cleaned_key}{cleaned_salt}'"
     return cleaned_key
 
-class _MemoryBasicInformation(ctypes.Structure):
-    _fields_ = [
-        ("BaseAddress", ctypes.c_void_p),
-        ("AllocationBase", ctypes.c_void_p),
-        ("AllocationProtect", wintypes.DWORD),
-        ("RegionSize", ctypes.c_size_t),
-        ("State", wintypes.DWORD),
-        ("Protect", wintypes.DWORD),
-        ("Type", wintypes.DWORD),
-    ]
+
+def _u64(data: bytes, off: int) -> int:
+    if off < 0 or off + 8 > len(data):
+        return 0
+    return struct.unpack_from("<Q", data, off)[0]
+
+
+def _key_ok(raw: bytes) -> bool:
+    return (
+        len(raw) == KEY_SZ
+        and len(set(raw)) >= 15
+        and raw != b"\x00" * KEY_SZ
+        and raw != b"\xff" * KEY_SZ
+    )
+
+
+def _verify_page1(enc_key: bytes, page1: bytes) -> bool:
+    """SQLCipher 4 首页 HMAC-SHA512 校验。"""
+    if len(page1) < PAGE_SZ or len(enc_key) != KEY_SZ:
+        return False
+    mac_salt = bytes(b ^ 0x3A for b in page1[:SALT_SZ])
+    mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=KEY_SZ)
+    hm = hmac_mod.new(
+        mac_key,
+        page1[SALT_SZ : PAGE_SZ - RESERVE_SZ + IV_SZ],
+        hashlib.sha512,
+    )
+    hm.update(struct.pack("<I", 1))
+    return hmac_mod.compare_digest(hm.digest(), page1[PAGE_SZ - HMAC_SZ : PAGE_SZ])
+
+
+def _decode_cipher_blob(blob: bytes) -> list[tuple[str, Optional[str]]]:
+    """还原 XOR 掩码后的 cipher blob 并提取 (64位key_hex, 可选32位salt_hex)。"""
+    dec = bytes(v ^ MASK[i % len(MASK)] for i, v in enumerate(blob))
+    out: list[tuple[str, Optional[str]]] = []
+    for match in _LIT_RE.finditer(dec):
+        run = match.group(1).decode("ascii", errors="ignore").lower()
+        starts = [0]
+        if len(run) > 96:
+            starts.extend(range(0, len(run) - 63, 32))
+            starts.append(len(run) - 64)
+        for start in dict.fromkeys(starts):
+            if start < 0 or start + 64 > len(run):
+                continue
+            key_hex = run[start : start + 64]
+            try:
+                raw_key = bytes.fromhex(key_hex)
+            except ValueError:
+                continue
+            if not _key_ok(raw_key):
+                continue
+            salt = run[start + 64 : start + 96] if start + 96 <= len(run) else None
+            pair = (raw_key.hex(), salt)
+            if pair not in out:
+                out.append(pair)
+    return out
+
+
+def _read_mem(handle: wt.HANDLE, addr: int, size: int) -> Optional[bytes]:
+    if not addr or size <= 0 or size > MAX_READ_SZ:
+        return None
+    buf = ctypes.create_string_buffer(size)
+    got = ctypes.c_size_t(0)
+    ok = k32.ReadProcessMemory(
+        handle,
+        ctypes.c_void_p(addr),
+        buf,
+        size,
+        ctypes.byref(got),
+    )
+    if ok and got.value > 0:
+        return buf.raw[: got.value]
+    return None
+
+
+def _enum_regions(handle: wt.HANDLE) -> list[tuple[int, int]]:
+    regions: list[tuple[int, int]] = []
+    addr = 0
+    mbi = _MemoryBasicInformation()
+    mbi_size = ctypes.sizeof(mbi)
+    while addr < MAX_SCAN_ADDR:
+        if not k32.VirtualQueryEx(handle, ctypes.c_void_p(addr), ctypes.byref(mbi), mbi_size):
+            break
+        base = mbi.BaseAddress or 0
+        size = mbi.RegionSize or 0
+        if mbi.State == _MEM_COMMIT and mbi.Protect in _READABLE_PROTECTIONS and 0 < size < MAX_REGION_SZ:
+            regions.append((base, size))
+        nxt = base + size
+        if nxt <= addr:
+            break
+        addr = nxt
+    return regions
+
+
+def _iter_chunks(
+    handle: wt.HANDLE,
+    regions: list[tuple[int, int]],
+    chunk_size: int = 2 << 20,
+    overlap: int = 0,
+):
+    for base, size in regions:
+        off = 0
+        tail = b""
+        tail_base = base
+        while off < size:
+            cur = min(chunk_size, size - off)
+            data = _read_mem(handle, base + off, cur) or b""
+            dbase = tail_base if tail else base + off
+            whole = tail + data
+            if whole:
+                yield dbase, whole
+                if overlap:
+                    tail = whole[-overlap:]
+                    tail_base = dbase + max(0, len(whole) - len(tail))
+                else:
+                    tail = b""
+                    tail_base = base + off + cur
+            else:
+                tail = b""
+                tail_base = base + off + cur
+            off += cur
+
 
 class CustomKeyProvider(KeyProvider):
-    """自定义密钥提供器：支持批量提取、缓存与单库兜底查询。"""
+    """通过扫描微信进程内 WCDB Cipher 配置提取并校验各数据库密钥的提供器。"""
 
     def __init__(self) -> None:
-        # 按 rel_path 缓存已解析的密钥，避免重复扫描或重复计算
         self._cache_by_rel_path: dict[str, str] = {}
-        # 可选：按 wxid 或 account_dir 缓存账号级主密钥（64 位 hex）
-        self._master_key_by_account: dict[str, str] = {}
+        self._missed_scopes: set[str] = set()
 
     def get_key(self, target: DatabaseTarget) -> Optional[str]:
-        """单库查询入口：优先读缓存，未命中时尝试提取。"""
+        """单库查询入口：优先读取缓存，未命中时返回 None（批量同步走 get_keys）。"""
         if target.is_plaintext:
             return None
-
-        if target.rel_path in self._cache_by_rel_path:
-            return self._cache_by_rel_path[target.rel_path]
-
-        account_key = self._get_account_master_key(target, process_status=None)
-        print("[CustomKeyProvider] target: ", target, "; account_key: ", account_key)
-        if not account_key:
-            return None
-
-        formatted = format_raw_sqlcipher_key(account_key, salt_hex=target.salt_hex)
-        self._cache_by_rel_path[target.rel_path] = formatted
-        return formatted
+        return self._cache_by_rel_path.get(target.rel_path)
 
     def get_keys(
         self,
         targets: Iterable[DatabaseTarget],
         process_status: Optional[ProcessStatus] = None,
     ) -> dict[str, str]:
-        """批量查询入口：同步阶段自动调用，适合一次性完成进程扫描与批量匹配。"""
+        """批量查询入口：按 salt 匹配目标库并回填 {target.rel_path: key}。"""
         target_list = [t for t in targets if not t.is_plaintext]
         if not target_list:
             return {}
+
+        _dbg(
+            f"get_keys targets={len(target_list)} "
+            f"running={getattr(process_status, 'is_running', None)} "
+            f"pids={getattr(process_status, 'pids', None)}"
+        )
 
         resolved: dict[str, str] = {}
         pending: list[DatabaseTarget] = []
@@ -106,256 +261,191 @@ class CustomKeyProvider(KeyProvider):
         if not pending:
             return resolved
 
-        # 若目标进程正在运行，可在此处执行一次进程内存扫描提取候选密钥
-        if process_status and process_status.is_running and process_status.pids:
-            self._extract_keys_from_processes(pending, process_status)
+        if not (process_status and process_status.is_running and process_status.pids):
+            _dbg("skip scan: process_status unavailable or process not running")
+            return resolved
 
-        for target in pending:
-            key = self.get_key(target)
-            if key:
-                resolved[target.rel_path] = key
+        scope_key = self._build_scope_key(pending, process_status)
+        if SKIP_REPEAT_SCAN_ON_MISS and scope_key in self._missed_scopes:
+            _dbg(f"skip repeat scan for scope={scope_key} (already missed)")
+            return resolved
+
+        by_salt, salt_to_targets = self._prepare_salt_index(pending)
+        if not by_salt:
+            return resolved
+
+        found_by_salt = self._scan_pids_for_salt_keys(process_status.pids, by_salt)
+        for salt_hex, key_hex in found_by_salt.items():
+            for target in salt_to_targets.get(salt_hex, []):
+                effective_salt = target.salt_hex or salt_hex
+                formatted = format_raw_sqlcipher_key(key_hex, salt_hex=effective_salt)
+                self._cache_by_rel_path[target.rel_path] = formatted
+                resolved[target.rel_path] = formatted
+
+        if not resolved:
+            self._missed_scopes.add(scope_key)
+        else:
+            self._missed_scopes.discard(scope_key)
 
         return resolved
 
-    def _get_account_master_key(
-        self,
-        target: DatabaseTarget,
-        process_status: Optional[ProcessStatus],
-    ) -> Optional[str]:
-        """获取账号级 64 位 raw key（可按 wxid / account_dir 缓存）。"""
-        cache_key = target.wxid or str(target.account_dir) or "*"
-        if cache_key in self._master_key_by_account:
-            return self._master_key_by_account[cache_key]
+    @staticmethod
+    def _build_scope_key(targets: list[DatabaseTarget], process_status: ProcessStatus) -> str:
+        account_part = targets[0].wxid or str(targets[0].account_dir or "*")
+        pids_part = ",".join(str(p) for p in sorted(set(process_status.pids)))
+        return f"{account_part}@{pids_part}"
 
-        if process_status and process_status.is_running and process_status.pids:
-            found = self._scan_pids_for_raw_key(process_status.pids, sample_target=target)
-            if found:
-                self._master_key_by_account[cache_key] = found
-                return found
-
-        return None
-
-    def _extract_keys_from_processes(
+    def _prepare_salt_index(
         self,
         targets: list[DatabaseTarget],
-        process_status: ProcessStatus,
-    ) -> None:
-        """批量提取钩子：若不同库使用同一账号主密钥，扫出一次即可填充所有目标。"""
-        sample = targets[0]
-        master_key = self._scan_pids_for_raw_key(process_status.pids, sample_target=sample)
-        if not master_key:
-            return
-
-        cache_key = sample.wxid or str(sample.account_dir) or "*"
-        self._master_key_by_account[cache_key] = master_key
+    ) -> tuple[dict[str, list[dict]], dict[str, list[DatabaseTarget]]]:
+        """为待解密目标读取 page1 并建立按 salt 索引的数据结构。"""
+        by_salt: dict[str, list[dict]] = {}
+        salt_to_targets: dict[str, list[DatabaseTarget]] = {}
 
         for target in targets:
-            if target.rel_path not in self._cache_by_rel_path:
-                self._cache_by_rel_path[target.rel_path] = format_raw_sqlcipher_key(
-                    master_key,
-                    salt_hex=target.salt_hex,
-                )
-
-    def _scan_pids_for_raw_key(
-        self,
-        pids: Iterable[int],
-        sample_target: DatabaseTarget,
-    ) -> Optional[str]:
-        """遍历 PID 扫描可读内存提取 32 字节候选 key，并用样本库首页验证真伪。"""
-        first_page = self._read_first_page(sample_target.db_path, page_size=4096)
-        if not first_page or len(first_page) < 32:
-            return None
-
-        salt_bytes = self._parse_salt_bytes(sample_target.salt_hex, first_page)
-        if not salt_bytes:
-            return None
-
-        for pid in pids:
-            if not self._can_open_process(pid):
+            page1 = self._read_page1(target.db_path)
+            if not page1:
+                _dbg(f"skip unreadable or short db: {target.rel_path} ({target.db_path})")
                 continue
 
-            for candidate_hex in self._iter_candidate_raw_keys_from_pid(pid):
-                if self._verify_raw_key_against_page(
-                    raw_key_hex=candidate_hex,
-                    first_page=first_page,
-                    salt_bytes=salt_bytes,
-                ):
-                    return candidate_hex
+            salt_hex = self._resolve_salt_hex(target.salt_hex, page1)
+            if not salt_hex:
+                _dbg(f"skip invalid salt for db: {target.rel_path}")
+                continue
 
-        return None
+            by_salt.setdefault(salt_hex, []).append(
+                {
+                    "rel": target.rel_path,
+                    "path": str(target.db_path),
+                    "salt": salt_hex,
+                    "page1": page1,
+                }
+            )
+            salt_to_targets.setdefault(salt_hex, []).append(target)
 
-    def _iter_candidate_raw_keys_from_pid(
-        self,
-        pid: int,
-        chunk_size: int = 4 * 1024 * 1024,
-        max_candidates: int = 256,
-    ) -> Iterable[str]:
-        """分块读取进程可读内存，产出 64 位 hex 候选 key。
-
-        实际使用时可在此替换为更精准的特征/指针/结构体提取规则。
-        """
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        open_process = kernel32.OpenProcess
-        open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        open_process.restype = wintypes.HANDLE
-
-        virtual_query_ex = kernel32.VirtualQueryEx
-        virtual_query_ex.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_void_p,
-            ctypes.POINTER(_MemoryBasicInformation),
-            ctypes.c_size_t,
-        ]
-        virtual_query_ex.restype = ctypes.c_size_t
-
-        read_process_memory = kernel32.ReadProcessMemory
-        read_process_memory.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        read_process_memory.restype = wintypes.BOOL
-
-        close_handle = kernel32.CloseHandle
-        close_handle.argtypes = [wintypes.HANDLE]
-        close_handle.restype = wintypes.BOOL
-
-        handle = open_process(_PROCESS_VM_READ | _PROCESS_QUERY_INFORMATION, False, wintypes.DWORD(pid))
-        if not handle:
-            return
-
-        seen: set[str] = set()
-        yielded = 0
-        # 示例：匹配常见 64 位十六进制 ASCII 文本形态；若内存中是原始 32 字节二进制，
-        # 可改为按锚点/偏移切片后 `.hex()` 输出
-        hex64_token_re = re.compile(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
-
-        try:
-            address = 0
-            max_address = 0x7FFFFFFFFFFF
-            mbi = _MemoryBasicInformation()
-            mbi_size = ctypes.sizeof(mbi)
-            overlap = 128
-
-            while address < max_address and yielded < max_candidates:
-                if virtual_query_ex(handle, ctypes.c_void_p(address), ctypes.byref(mbi), mbi_size) == 0:
-                    break
-
-                base = mbi.BaseAddress or 0
-                size = mbi.RegionSize or 0
-                prot = mbi.Protect & 0xFF
-                is_valid = (
-                    (mbi.State & _MEM_COMMIT) != 0
-                    and (mbi.Protect & _PAGE_GUARD) == 0
-                    and prot not in {_PAGE_NOACCESS}
-                    and prot in _READABLE_PROTECTIONS
-                    and size > 0
-                )
-
-                if is_valid:
-                    offset = 0
-                    carry = b""
-                    while offset < size and yielded < max_candidates:
-                        to_read = min(chunk_size, size - offset)
-                        buf = ctypes.create_string_buffer(to_read)
-                        bytes_read = ctypes.c_size_t(0)
-
-                        ok = read_process_memory(
-                            handle,
-                            ctypes.c_void_p(base + offset),
-                            buf,
-                            to_read,
-                            ctypes.byref(bytes_read),
-                        )
-                        if ok and bytes_read.value > 0:
-                            window = carry + buf.raw[: bytes_read.value]
-                            for match in hex64_token_re.finditer(window):
-                                hex_str = match.group(0).decode("ascii").lower()
-                                if hex_str not in seen:
-                                    seen.add(hex_str)
-                                    yield hex_str
-                                    yielded += 1
-                                    if yielded >= max_candidates:
-                                        break
-                            carry = window[-overlap:] if len(window) >= overlap else window
-                        else:
-                            carry = b""
-
-                        offset += to_read
-
-                next_addr = base + size
-                if next_addr <= address:
-                    break
-                address = next_addr
-        finally:
-            close_handle(handle)
+        return by_salt, salt_to_targets
 
     @staticmethod
-    def _read_first_page(db_path: Optional[str], page_size: int = 4096) -> Optional[bytes]:
-        """读取目标数据库首屏字节用于候选密钥校验。"""
+    def _read_page1(db_path: Optional[Path | str]) -> Optional[bytes]:
         if not db_path:
             return None
         path = Path(db_path)
         if not path.is_file():
             return None
-        with path.open("rb") as f:
-            return f.read(page_size)
+        try:
+            if path.stat().st_size < PAGE_SZ:
+                return None
+            with path.open("rb") as f:
+                page1 = f.read(PAGE_SZ)
+        except OSError:
+            return None
+        if len(page1) < PAGE_SZ or page1[:16] == SQLITE_HDR:
+            return None
+        return page1
 
     @staticmethod
-    def _parse_salt_bytes(salt_hex: Optional[str], first_page: bytes) -> Optional[bytes]:
-        """优先使用 target.salt_hex，缺失时回退取文件头前 16 字节。"""
+    def _resolve_salt_hex(salt_hex: Optional[str], page1: bytes) -> Optional[str]:
         if salt_hex:
-            cleaned = salt_hex.strip()
-            if len(cleaned) == 32:
+            cleaned = salt_hex.strip().lower()
+            if len(cleaned) == SALT_SZ * 2:
                 try:
-                    return bytes.fromhex(cleaned)
+                    bytes.fromhex(cleaned)
+                    return cleaned
                 except ValueError:
                     pass
-        if len(first_page) >= 16:
-            return first_page[:16]
+        if len(page1) >= SALT_SZ:
+            return page1[:SALT_SZ].hex()
         return None
 
-    @staticmethod
-    def _verify_raw_key_against_page(
-        raw_key_hex: str,
-        first_page: bytes,
-        salt_bytes: bytes,
-    ) -> bool:
-        """校验 64 位 raw key 是否能匹配当前 SQLCipher 首屏结构。
+    def _scan_pids_for_salt_keys(
+        self,
+        pids: Iterable[int],
+        by_salt: dict[str, list[dict]],
+    ) -> dict[str, str]:
+        """扫描指定 PID 列表中的 WCDB Cipher blob，用首页 HMAC 校验并返回 {salt_hex: key_hex}。"""
+        remaining = set(by_salt.keys())
+        keymap: dict[str, str] = {}
+        needle_len = len(NEEDLE)
 
-        说明：不同 SQLCipher / WCDB 配置的 KDF 迭代次数、HMAC 算法或页尾保留字节
-        可能不同。若项目中已有 `build_sqlcipher_key_candidates` 或解密校验函数，
-        优先直接复用项目的参数配置。
-        """
-        try:
-            raw_key = bytes.fromhex(raw_key_hex)
-        except ValueError:
-            return False
+        for pid in pids:
+            if not remaining:
+                break
 
-        if len(raw_key) != 32 or len(salt_bytes) != 16:
-            return False
+            handle = k32.OpenProcess(0x0010 | 0x0400, False, int(pid))
+            if not handle:
+                _dbg(f"pid={pid} OpenProcess failed, err={ctypes.get_last_error()}")
+                continue
 
-        # 示例：基于常见 SQLCipher raw-key 派生逻辑做轻量校验（如 PBKDF2-HMAC-SHA512）
-        # 如目标库采用不同 KDF 参数或页布局，请调整 iterations / hash_name / 切片偏移
-        derived = hashlib.pbkdf2_hmac("sha512", raw_key, salt_bytes, iterations=4000, dklen=64)
-        enc_key = derived[:32]
-        hmac_salt = bytes(b ^ 0x3A for b in salt_bytes)
-        mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, hmac_salt, iterations=2, dklen=32)
+            try:
+                regions = _enum_regions(handle)
+                needle_addrs: set[int] = set()
+                for base, data in _iter_chunks(handle, regions, overlap=needle_len - 1):
+                    pos = data.find(NEEDLE)
+                    while pos >= 0:
+                        needle_addrs.add(base + pos)
+                        pos = data.find(NEEDLE, pos + 1)
 
-        # 常见页尾含 IV 与 HMAC 时，末尾区域可做完整性比对；此处演示最小可用形态
-        _ = hmac.new(mac_key, b"", hashlib.sha512)
-        _ = first_page
-        return False
+                _dbg(f"pid={pid} regions={len(regions)} needle_hits={len(needle_addrs)}")
+                if not needle_addrs:
+                    continue
 
-    @staticmethod
-    def _can_open_process(pid: int) -> bool:
-        """快速检查当前权限是否可打开目标进程句柄（Windows）。"""
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, wintypes.DWORD(pid))
-        if not handle:
-            return False
-        kernel32.CloseHandle(handle)
-        return True
+                patterns = [
+                    (struct.pack("<Q", addr) + struct.pack("<Q", needle_len), addr)
+                    for addr in needle_addrs
+                ]
+                seen_candidates: set[tuple[str, Optional[str]]] = set()
+
+                for base, data in _iter_chunks(handle, regions, overlap=0x80):
+                    if not remaining:
+                        break
+                    for pat, _addr in patterns:
+                        pos = data.find(pat)
+                        while pos >= 0:
+                            qaddr = base + pos
+                            node = _read_mem(handle, qaddr - 0x10, 0x50)
+                            if (
+                                node
+                                and len(node) >= 0x40
+                                and _u64(node, 0x10) in needle_addrs
+                                and _u64(node, 0x18) == needle_len
+                            ):
+                                cfg = _u64(node, 0x28)
+                                if 0x10000 <= cfg < MAX_USER:
+                                    obj = _read_mem(handle, cfg + 0x88, 0x28)
+                                    if obj and len(obj) >= 0x18:
+                                        dptr, dlen = _u64(obj, 0x8), _u64(obj, 0x10)
+                                        if 0 < dlen <= BLOB_MAX and 0x10000 <= dptr < MAX_USER:
+                                            blob = _read_mem(handle, dptr, int(dlen))
+                                            if blob and len(blob) == dlen:
+                                                for key_hex, blob_salt in _decode_cipher_blob(blob):
+                                                    pair = (key_hex, blob_salt)
+                                                    if pair in seen_candidates:
+                                                        continue
+                                                    seen_candidates.add(pair)
+                                                    raw_key = bytes.fromhex(key_hex)
+                                                    candidate_salts = (
+                                                        [blob_salt]
+                                                        if blob_salt in remaining
+                                                        else list(remaining)
+                                                    )
+                                                    for salt_hex in candidate_salts:
+                                                        for db_info in by_salt.get(salt_hex, []):
+                                                            if _verify_page1(raw_key, db_info["page1"]):
+                                                                keymap[salt_hex] = key_hex
+                                                                remaining.discard(salt_hex)
+                                                                _dbg(
+                                                                    f"pid={pid} matched salt={salt_hex} "
+                                                                    f"via db={db_info['rel']}"
+                                                                )
+                                                                break
+                            pos = data.find(pat, pos + 1)
+
+                _dbg(
+                    f"pid={pid} candidates={len(seen_candidates)} "
+                    f"matched_so_far={len(keymap)} remaining_salts={len(remaining)}"
+                )
+            finally:
+                k32.CloseHandle(handle)
+
+        return keymap
